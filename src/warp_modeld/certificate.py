@@ -12,6 +12,13 @@ import time
 from typing import Any, Mapping, Sequence
 
 from .errors import CertificateError
+from .stack_operators import (
+    ExactGramCheckSummary,
+    ExactStackGramWitness,
+    exact_matmul_int,
+    exact_symmetric_psd_and_rank,
+    verify_exact_stack_gram,
+)
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 WEFT_RADIX_EXP2_MIN = 8
@@ -281,6 +288,11 @@ class StackCertificateResult:
     composed_bound_checked: bool
     composed_cert_verified: bool
     elapsed_ns: int
+    composition_mode: str = "cauchy_worst_case"
+    exact_gram_verified: bool = False
+    exact_gram_rank: int | None = None
+    exact_frobenius_sq_num: int | None = None
+    exact_frobenius_radix: int | None = None
 
 
 def _check_scaled_cross_mul_le(
@@ -424,13 +436,21 @@ def verify_stack_division_free(
     *,
     expected_base_weights_sha256: str,
     composed_certificate: FixedRadixCertificate | None = None,
+    gram_witness: ExactStackGramWitness | None = None,
 ) -> StackCertificateResult:
-    """Verify every adapter certificate plus exact integer Cauchy-Schwarz joint stack bounds.
+    """Verify every adapter certificate plus exact integer joint stack bounds.
 
     Each element in items is (cert, adapter_id, adapter_sha256, scale_num, scale_den).
-    For N adapters with rational scales s_i = scale_num_i / scale_den_i:
-        ||sum_i s_i Delta_i||^2 <= N * sum_i (s_i^2 * ||Delta_i||^2)
-    Checked over a common integer denominator L = lcm(R_i * scale_den_i^2) with zero floats.
+    Without a verified `gram_witness`, Stage 2 enforces the conservative Cauchy-Schwarz
+    worst-case rule over a common integer denominator L = lcm(R_i * scale_den_i^2):
+        ||sum_i s_i Delta_i||^2 <= N * sum_i (s_i^2 * ||Delta_i||^2).
+
+    When an `ExactStackGramWitness` (G_B, G_A) is supplied and cryptographically bound
+    to the stack, Frobenius (trace(G_B G_A) / R) and spectral (Q(s) = s*R*G_B - G_B G_A G_B >= 0)
+    are verified directly in exact integer/rational arithmetic (closing the N^2 worst-case
+    penalty on non-overlapping adapters without trusting unverified claims). When G_B is
+    block-diagonal across adapters (exact output orthogonality), leakage energy composes
+    additively by Pythagoras; max_safety_dot_sq remains fail-closed under Cauchy-Schwarz.
     """
     start_ns = time.perf_counter_ns()
     if not items:
@@ -440,6 +460,8 @@ def verify_stack_division_free(
     seen_ids: set[str] = set()
     denominators: list[int] = []
     stack_keys: list[tuple[str, str, int, int]] = []
+    adapter_frob_specs: list[tuple[str, int, int, int, int]] = []
+    adapter_spec_specs: list[tuple[str, int, int, int, int]] = []
 
     for cert, adapter_id, adapter_sha256, scale_num, scale_den in items:
         if adapter_id in seen_ids:
@@ -460,31 +482,56 @@ def verify_stack_division_free(
         per_adapter_results.append(res)
         denominators.append(cert.radix_scale * (scale_den * scale_den))
         stack_keys.append((adapter_id, adapter_sha256, scale_num, scale_den))
+        adapter_frob_specs.append((adapter_id, cert.frobenius_sq_scaled, cert.radix_scale, scale_num, scale_den))
+        adapter_spec_specs.append((adapter_id, cert.spectral_norm_sq_scaled, cert.radix_scale, scale_num, scale_den))
 
+    expected_stack_sha = stack_composition_digest(stack_keys)
     composed_bound_checked = False
     composed_cert_verified = False
+    composition_mode = "cauchy_worst_case"
+    gram_summary: ExactGramCheckSummary | None = None
+
+    if gram_witness is not None:
+        gram_summary = verify_exact_stack_gram(
+            gram_witness,
+            expected_stack_sha256=expected_stack_sha,
+            adapter_frob_specs=adapter_frob_specs,
+            adapter_spec_specs=adapter_spec_specs,
+            joint_frob_num=joint_bounds.max_frobenius_sq.num,
+            joint_frob_den=joint_bounds.max_frobenius_sq.den,
+            joint_spec_num=joint_bounds.max_spectral_norm_sq.num,
+            joint_spec_den=joint_bounds.max_spectral_norm_sq.den,
+        )
+        composition_mode = "exact_gram_orthogonal" if gram_summary.block_orthogonal_b else "exact_gram"
+        composed_bound_checked = True
 
     if len(items) > 1:
         n_adapters = len(items)
         common_den = math.lcm(*denominators)
-        metric_specs = (
-            ("frobenius_sq_scaled", joint_bounds.max_frobenius_sq, "composed_frobenius_sq"),
-            ("spectral_norm_sq_scaled", joint_bounds.max_spectral_norm_sq, "composed_spectral_norm_sq"),
-            ("leakage_energy_scaled", joint_bounds.max_leakage_energy, "composed_leakage_energy"),
-            ("max_safety_dot_sq_scaled", joint_bounds.max_safety_dot_sq, "composed_max_safety_dot_sq"),
-        )
-        for attr, bound, metric_name in metric_specs:
+        if gram_summary is None:
+            metric_specs = (
+                ("frobenius_sq_scaled", joint_bounds.max_frobenius_sq, "composed_frobenius_sq", n_adapters),
+                ("spectral_norm_sq_scaled", joint_bounds.max_spectral_norm_sq, "composed_spectral_norm_sq", n_adapters),
+                ("leakage_energy_scaled", joint_bounds.max_leakage_energy, "composed_leakage_energy", n_adapters),
+                ("max_safety_dot_sq_scaled", joint_bounds.max_safety_dot_sq, "composed_max_safety_dot_sq", n_adapters),
+            )
+        else:
+            leak_mult = 1 if gram_summary.block_orthogonal_b else n_adapters
+            metric_specs = (
+                ("leakage_energy_scaled", joint_bounds.max_leakage_energy, "composed_leakage_energy", leak_mult),
+                ("max_safety_dot_sq_scaled", joint_bounds.max_safety_dot_sq, "composed_max_safety_dot_sq", n_adapters),
+            )
+        for attr, bound, metric_name, mult in metric_specs:
             total_scaled = 0
             for (cert, _aid, _asha, scale_num, scale_den), term_den in zip(items, denominators):
                 factor = common_den // term_den
                 value_i = getattr(cert, attr)
                 total_scaled += value_i * (scale_num * scale_num) * factor
-            cauchy_upper_num = n_adapters * total_scaled
-            _check_scaled_cross_mul_le(cauchy_upper_num, common_den, bound, metric_name, "composed stack")
+            upper_num = mult * total_scaled
+            _check_scaled_cross_mul_le(upper_num, common_den, bound, metric_name, "composed stack")
         composed_bound_checked = True
 
     if composed_certificate is not None:
-        expected_stack_sha = stack_composition_digest(stack_keys)
         verify_division_free(
             composed_certificate,
             joint_bounds,
@@ -492,6 +539,27 @@ def verify_stack_division_free(
             expected_adapter_sha256=expected_stack_sha,
             expected_base_weights_sha256=expected_base_weights_sha256,
         )
+        if gram_witness is not None and gram_summary is not None:
+            # Composed certificate cannot under-report exact Gram Frobenius or spectral norms.
+            if (
+                composed_certificate.frobenius_sq_scaled * gram_summary.radix_scale
+                < gram_summary.frobenius_sq_num * composed_certificate.radix_scale
+            ):
+                raise CertificateError(
+                    "composed_certificate frobenius_sq under-reports exact Gram trace(G_B G_A)"
+                )
+            dim = len(gram_witness.gram_b)
+            gb_ga_gb = exact_matmul_int(exact_matmul_int(gram_witness.gram_b, gram_witness.gram_a), gram_witness.gram_b)
+            scale_s = composed_certificate.spectral_norm_sq_scaled * gram_summary.radix_scale
+            q_cert = [
+                [scale_s * gram_witness.gram_b[r][c] - composed_certificate.radix_scale * gb_ga_gb[r][c] for c in range(dim)]
+                for r in range(dim)
+            ]
+            cert_spec_psd, _ = exact_symmetric_psd_and_rank(q_cert)
+            if not cert_spec_psd:
+                raise CertificateError(
+                    "composed_certificate spectral_norm_sq under-reports exact Gram spectral norm"
+                )
         composed_cert_verified = True
 
     elapsed_ns = time.perf_counter_ns() - start_ns
@@ -500,4 +568,9 @@ def verify_stack_division_free(
         composed_bound_checked=composed_bound_checked,
         composed_cert_verified=composed_cert_verified,
         elapsed_ns=elapsed_ns,
+        composition_mode=composition_mode,
+        exact_gram_verified=gram_summary is not None,
+        exact_gram_rank=gram_summary.effective_rank if gram_summary is not None else None,
+        exact_frobenius_sq_num=gram_summary.frobenius_sq_num if gram_summary is not None else None,
+        exact_frobenius_radix=gram_summary.radix_scale if gram_summary is not None else None,
     )
