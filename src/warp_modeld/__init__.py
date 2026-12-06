@@ -54,6 +54,16 @@ from .llama_client import (
 )
 from .live_probe import LiveAttestationReport, extract_build_commit, verify_live_server_attestation
 from .server import loads_strict_json
+from .stack_operators import (
+    ExactGramCheckSummary,
+    ExactStackGramWitness,
+    exact_symmetric_psd_and_rank,
+    verify_calibration_rank_gate,
+    verify_discrete_rss_stability,
+    verify_exact_stack_gram,
+    verify_lawvere_additive_budget,
+    verify_routh_hurwitz_3rd_order,
+)
 from .state_banks import (
     ALL_STATE_BANKS,
     STATE_BANK_KV,
@@ -79,6 +89,8 @@ __all__ = [
     "CheckpointFingerprint",
     "CheckpointMismatchError",
     "ContestedLineageError",
+    "ExactGramCheckSummary",
+    "ExactStackGramWitness",
     "FixedRadixCertificate",
     "ForgedCanaryError",
     "HmacSha256Signer",
@@ -114,6 +126,7 @@ __all__ = [
     "WarpModeld",
     "ZoneManifestDriftError",
     "compute_zone_manifest_id",
+    "exact_symmetric_psd_and_rank",
     "extract_build_commit",
     "find_missing_llama_server_flags",
     "loads_strict_json",
@@ -123,8 +136,13 @@ __all__ = [
     "validate_zone_manifest_id",
     "verify_adapter_bytes_against_certificate",
     "verify_adapter_file_against_certificate",
+    "verify_calibration_rank_gate",
+    "verify_discrete_rss_stability",
     "verify_division_free",
+    "verify_exact_stack_gram",
+    "verify_lawvere_additive_budget",
     "verify_live_server_attestation",
+    "verify_routh_hurwitz_3rd_order",
     "verify_stack_division_free",
     "verify_stage1",
     "verify_zone_manifest_dict",
